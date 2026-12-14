@@ -33,7 +33,11 @@ def load_documents():
     # - File .pdf: mỗi trang một dict, source = f"{path.name} trang {số trang}" (đếm từ 1),
     #   text = page.extract_text() or ""  (dùng PdfReader(path).pages)
     # - Duyệt file theo thứ tự tên: sorted(DOCS_DIR.iterdir())
-    raise NotImplementedError("TODO 1: load_documents")
+    docs = []
+    for path in sorted(DOCS_DIR.iterdir()):
+        if path.suffix.lower() in [".md", ".txt"]:
+            docs.append({"source": path.name, "text": path.read_text(encoding="utf-8")})
+    return docs
 
 
 # Bước 2: cắt mỗi tài liệu thành các đoạn nhỏ, có gối đầu
@@ -43,7 +47,19 @@ def split_into_chunks(docs):
     # - Đoạn sau bắt đầu cách đoạn trước step = CHUNK_WORDS - OVERLAP_WORDS chữ
     # - Mỗi đoạn là dict {"source": doc["source"], "text": " ".join(các chữ của đoạn)}
     # - Đoạn nào đã chạm cuối tài liệu thì dừng, đừng tạo thêm đoạn chỉ toàn phần gối
-    raise NotImplementedError("TODO 2: split_into_chunks")
+    chunks = []
+    step = CHUNK_WORDS - OVERLAP_WORDS
+    for doc in docs:
+        words = doc["text"].split()
+        for start in range(0, len(words), step):
+            chunks.append({
+                "source": doc["source"],
+                "text": " ".join(words[start:start + CHUNK_WORDS])
+            })
+            if start + CHUNK_WORDS >= len(words):
+                break
+
+    return chunks
 
 
 # Bước 3: đổi chữ thành vector bằng model embedding của Gemini
@@ -53,8 +69,24 @@ def embed(client, texts, task_type):
     # - config = types.EmbedContentConfig(task_type=task_type, output_dimensionality=768)
     # - Vector nằm ở [e.values for e in result.embeddings]
     # - Chỉ lấy 768 chiều thì Gemini KHÔNG tự chuẩn hoá: chia mỗi hàng cho độ dài của nó (np.linalg.norm)
-    raise NotImplementedError("TODO 3: embed")
+    vectors = []
+    for i in range(0, len(texts), 20):
+        for attempt in range(5):
+            try:
+                result = client.models.embed_content(
+                    model=EMBED_MODEL,
+                    contents=texts[i:i + 20],
+                    config=types.EmbedContentConfig(task_type=task_type, output_dimensionality=768)
+                )
+                break
+            except errors.APIError as e:
+                if e.code != 429 or attempt == 4:
+                    raise
+                
+        vectors += [e.values for e in result.embeddings]
 
+    vectors = np.array(vectors, dtype=np.float32)
+    return vectors / np.linalg.norm(vectors, axis=1, keepdims=True)
 
 # Bước 4: nối Bước 1 → 3 thành kho tìm kiếm (chạy một lần, có cache)
 @st.cache_resource(show_spinner="Đang đọc tài liệu và tạo vector (chỉ chạy lần đầu)...")
@@ -65,7 +97,9 @@ def build_index(_client):
     # - return chunks, vectors
     # @st.cache_resource ở trên giữ kết quả cho các lần Streamlit chạy lại, nên Gemini chỉ bị gọi một lần.
     # Tên tham số _client có dấu gạch dưới để Streamlit không băm nó khi làm khoá cache.
-    raise NotImplementedError("TODO 4: build_index")
+    chunks = split_into_chunks(load_documents())
+    vectors = embed(_client, [c["text"] for c in chunks], "RETRIEVAL_DOCUMENT")
+    return chunks, vectors
 
 
 # Bước 5: tìm k đoạn giống câu hỏi nhất
@@ -74,7 +108,10 @@ def search(client, question, chunks, vectors, k=TOP_K):
     # - Mã hoá câu hỏi bằng embed(...) với task_type "RETRIEVAL_QUERY", lấy hàng đầu tiên
     # - Điểm giống = vectors @ vector_câu_hỏi (vector đã dài 1 nên đây chính là cosine)
     # - Lấy vị trí k điểm cao nhất (np.argsort, đảo ngược), trả về list dict {**chunks[i], "score": float(điểm)}
-    raise NotImplementedError("TODO 5: search")
+    q = embed(client, [question], "RETRIEVAL_QUERY")[0]
+    scores = vectors @ q
+    idxs = np.argsort(scores)[::-1][:k]
+    return [{**chunks[i], "score": float(scores[i])} for i in idxs]
 
 
 # Bước 6: ghép tài liệu vào prompt và hỏi Gemini
@@ -85,7 +122,15 @@ def answer(client, question, hits):
     # - client.models.generate_content(model=CHAT_MODEL, contents=..., config=types.GenerateContentConfig(
     #       system_instruction=SYSTEM_PROMPT, temperature=0))
     # - Trả về response.text
-    raise NotImplementedError("TODO 6: answer")
+    response = client.models.generate_content(
+        model=CHAT_MODEL,
+        contents="TÀI LIỆU:\n" + "\n\n".join(f"[{i+1}] {h['source']} {h['text']}" for i, h in enumerate(hits)) + f"\n\nCÂU HỎI: {question}",
+        config=types.GenerateContentConfig(
+            system_instruction=SYSTEM_PROMPT,
+            temperature=0
+        )
+    )
+    return response.text
 
 
 def get_api_key():
